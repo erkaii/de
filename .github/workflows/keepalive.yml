@@ -1,0 +1,29 @@
+name: keep-alive
+
+# 每 10 分钟敲一次 /health，让 Render 的免费容器不要睡过去。
+# 需要在仓库 Settings -> Secrets and variables -> Actions -> Variables 里加：
+#   HOLDEM_URL = https://你的服务.onrender.com
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: keep-alive
+  cancel-in-progress: true
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: hit /health
+        env:
+          URL: ${{ vars.HOLDEM_URL }}
+        run: |
+          set -e
+          if [ -z "$URL" ]; then echo "HOLDEM_URL is not set" >&2; exit 1; fi
+          curl -fsS --max-time 60 "$URL/health"
+          echo

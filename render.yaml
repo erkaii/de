@@ -1,0 +1,32 @@
+# Render Blueprints：一个免费 Web Service + 一个免费 Postgres。
+# 在 Render Dashboard -> New -> Blueprint 里选这个仓库即可，或者手动照着建。
+services:
+  - type: web
+    name: holdem
+    runtime: node
+    plan: free
+    # 离中国大陆近，延迟低；换成别区也行
+    region: singapore
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    # 冷启动时 Render 靠它判断容器是否就绪
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      # 一定要 postgres：内存模式在容器被回收后什么都留不下
+      - key: STORE
+        value: postgres
+      - key: DATABASE_URL
+        fromDatabase:
+          name: holdem-db
+          property: connectionString
+      - key: QUIET_LOGS
+        value: "1"
+
+databases:
+  - name: holdem-db
+    plan: free
+    region: singapore
+    # Render 的免费 PG 实例 30 天后会过期，见 README「数据库」一节
