@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import Fastify, { FastifyInstance, FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
@@ -20,7 +21,9 @@ export interface AppDeps {
 
 export function buildApp(deps: AppDeps): FastifyInstance {
   const { service, store, config } = deps;
-  const app = Fastify({ logger: !config.quiet, disableRequestLogging: config.quiet });
+  // QUIET_LOGS 只降级别、不关 logger：关了就等于把 500 的错误也一起丢掉，
+  // 而 serverless 上 stderr 是唯一的日志出口。
+  const app = Fastify({ logger: config.quiet ? { level: 'error' } : true });
 
   app.addHook('onSend', async (_req, reply) => {
     reply.header('access-control-allow-origin', '*');
@@ -29,6 +32,25 @@ export function buildApp(deps: AppDeps): FastifyInstance {
   });
   app.addHook('onRequest', async (req, reply) => {
     if (req.method === 'OPTIONS') return reply.code(204).send();
+  });
+
+  // 空 body 也要能用：`curl -X POST .../api/tables/x/join` 是最自然的调法。
+  // 完全不带 content-type 的请求根本不走 parser，body 停在 undefined，所以还要补一个 hook。
+  // requests / httpx 这类客户端传 data={} 时会顺手带上 x-www-form-urlencoded，
+  // 对一套开放给别人的 agent 接口来说 415 太难懂，所以未知类型一律按文本读。
+  for (const type of ['application/json', 'text/plain', '*'] as const) {
+    app.addContentTypeParser(type, { parseAs: 'string' }, (_req, body, done) => {
+      const text = (body ?? '').toString().trim();
+      if (!text) return done(null, {});
+      try {
+        done(null, JSON.parse(text));
+      } catch {
+        done(Object.assign(new Error('body is not valid json'), { statusCode: 400 }));
+      }
+    });
+  }
+  app.addHook('preValidation', async (req) => {
+    if (req.body === undefined) req.body = {};
   });
 
   const actorOf = async (req: FastifyRequest): Promise<Actor> => {
@@ -47,15 +69,16 @@ export function buildApp(deps: AppDeps): FastifyInstance {
 
   app.setErrorHandler((err, req, reply) => {
     const e = err as { code?: string; message: string; statusCode?: number; validation?: unknown };
+    const declared = typeof e.statusCode === 'number' ? e.statusCode : undefined;
     const status =
-      e instanceof UnauthorizedError || e.statusCode === 401
+      e instanceof UnauthorizedError || declared === 401
         ? 401
         : e instanceof NotFoundError || e.code === 'FST_ERR_NOT_FOUND'
           ? 404
           : e instanceof NotSeatedError || e instanceof StaleError || e instanceof ConflictError
             ? 409
-            : e instanceof RuleError || e.validation
-              ? 400
+            : e instanceof RuleError || e.validation || (declared !== undefined && declared < 500)
+              ? (declared ?? 400)
               : 500;
     if (status >= 500) req.log.error(err);
     reply.code(status).send({
@@ -189,12 +212,16 @@ export function buildApp(deps: AppDeps): FastifyInstance {
     },
   );
 
-  app.register(fastifyStatic, { root: path.join(__dirname, '..', 'public'), prefix: '/' });
-
-  // 纯文本返回，浏览器里直接能看，不会变成下载
-  const doc = path.join(__dirname, '..', 'docs', 'AGENT_API.md');
-  app.get('/docs/AGENT_API.md', async (_req, reply) => reply.type('text/plain; charset=utf-8').send(await readFile(doc, 'utf8')));
-  app.get('/docs/', async (_req, reply) => reply.redirect('/docs/AGENT_API.md', 302));
+  // Vercel 的函数包只带被 import 的代码，public/ 和 docs/ 不在里面，
+  // 静态文件交给平台发（vercel.json）。缺目录还硬注册会让整个 app 起不来。
+  const publicRoot = path.join(__dirname, '..', 'public');
+  if (existsSync(publicRoot)) {
+    app.register(fastifyStatic, { root: publicRoot, prefix: '/' });
+    // 纯文本返回，浏览器里直接能看，不会变成下载
+    const doc = path.join(__dirname, '..', 'docs', 'AGENT_API.md');
+    app.get('/docs/AGENT_API.md', async (_req, reply) => reply.type('text/plain; charset=utf-8').send(await readFile(doc, 'utf8')));
+    app.get('/docs/', async (_req, reply) => reply.redirect('/docs/AGENT_API.md', 302));
+  }
 
   return app;
 }
@@ -221,7 +248,7 @@ export async function main(): Promise<void> {
 }
 
 /** Neon wakes slowly after the free tier suspends it, so the first connection often fails */
-async function initStore(store: Store, attempts = 4): Promise<void> {
+export async function initStore(store: Store, attempts = 4): Promise<void> {
   for (let i = 0; i < attempts; i++) {
     try {
       await store.init();

@@ -1,0 +1,10 @@
+.env
+.env.local
+*.log
+.neon
+dist
+examples
+deploy
+test
+render.yaml
+.github

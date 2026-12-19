@@ -89,7 +89,7 @@ async function register() {
 /* ---------- 大厅 ---------- */
 
 async function loadLobby() {
-  if ($('lobby').hidden) return;
+  if ($('lobby').hidden || document.hidden) return;
   try {
     const { tables } = await api('/api/tables', { quiet: true });
     $('tables').innerHTML = tables.length
@@ -191,7 +191,8 @@ function leaveTable() {
 }
 
 async function refresh() {
-  if (!S.tableId) return;
+  // 后台标签页不轮询：serverless 上每个请求都是一次函数调用，别让挂着的页烧额度
+  if (!S.tableId || document.hidden) return;
   try {
     const view = await api(`/api/tables/${S.tableId}`, { quiet: true });
     S.view = view;
@@ -202,9 +203,17 @@ async function refresh() {
     }
   } catch (err) {
     if (err.message === 'offline') {
-      S.lastError = '连接断开，正在重连（冷启动约 30 秒）';
+      S.lastError = '连接断开，正在重连';
       $('t_status').textContent = S.lastError;
       $('t_status').classList.add('bad');
+    } else if (err.status === 401) {
+      // 本地 token 在服务器上已经不存在（重建数据库、换环境）：
+      // 继续留在牌桌页只会永远空白，直接把身份清掉退回大厅重新进入。
+      localStorage.removeItem(LS);
+      S.me = null;
+      leaveTable();
+      renderIdentity();
+      toast('本地 token 已失效，请重新填名字进入', 'ok');
     } else if (err.status === 404) {
       toast('这张桌子不在服务器上了（内存模式重启会丢桌），请重新加入', 'ok');
       leaveTable();

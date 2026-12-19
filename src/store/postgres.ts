@@ -39,6 +39,11 @@ CREATE TABLE IF NOT EXISTS hands (
 export class PostgresStore implements Store {
   private sql: postgres.Sql;
 
+  /** TableState / HandRecord 是 interface，过不了 postgres.js 那个带索引签名的 JSONValue */
+  private json(value: unknown) {
+    return this.sql.json(value as Parameters<postgres.Sql['json']>[0]);
+  }
+
   constructor(url: string) {
     this.sql = postgres(url, {
       max: 1,
@@ -46,11 +51,23 @@ export class PostgresStore implements Store {
       connect_timeout: 10,
       // Neon's pooled endpoint rejects named prepared statements
       prepare: false,
+      // 默认实现会把每条 NOTICE 打进 stdout，而每次冷启动建表正好会刷 5 条
+      onnotice: () => {},
     });
   }
 
   async init(): Promise<void> {
-    await this.sql.unsafe(SCHEMA);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.sql.unsafe(SCHEMA);
+        return;
+      } catch (err) {
+        // IF NOT EXISTS 并不并发安全：冷启动时几个函数实例同时建表，
+        // 都通过了存在性检查，后到的会拿 42P07/42710。整段是一个事务，重来一次就行。
+        const code = (err as { code?: string }).code;
+        if ((code !== '42P07' && code !== '42710') || attempt >= 2) throw err;
+      }
+    }
   }
 
   async close(): Promise<void> {
@@ -58,8 +75,10 @@ export class PostgresStore implements Store {
   }
 
   async createTable(state: TableState): Promise<void> {
+    // 必须走 sql.json：自己先 JSON.stringify 会被当成普通文本再套一层引号，
+    // 存进去是双重编码的 jsonb 字符串，读回来是 string，引擎当场炸。
     try {
-      await this.sql`INSERT INTO tables (id, version, state) VALUES (${state.id}, ${state.version}, ${sqlJson(this.sql, state)})`;
+      await this.sql`INSERT INTO tables (id, version, state) VALUES (${state.id}, ${state.version}, ${this.json(state)})`;
       await this.sql`INSERT INTO codes (code, table_id) VALUES (${state.joinCode.toUpperCase()}, ${state.id})`;
     } catch (err) {
       if ((err as { code?: string }).code === '23505') throw new ConflictError('table already exists');
@@ -76,7 +95,7 @@ export class PostgresStore implements Store {
   async commitTable(state: TableState, expectedVersion: number): Promise<void> {
     const rows = await this.sql`
       UPDATE tables
-         SET version = ${state.version}, state = ${sqlJson(this.sql, state)}, updated_at = now()
+         SET version = ${state.version}, state = ${this.json(state)}, updated_at = now()
        WHERE id = ${state.id} AND version = ${expectedVersion}
        RETURNING id`;
     if (!rows.length) throw new StaleError(`version moved: expected ${expectedVersion}`);
@@ -117,7 +136,7 @@ export class PostgresStore implements Store {
   async saveHand(record: HandRecord): Promise<void> {
     await this.sql`
       INSERT INTO hands (table_id, hand_no, record)
-      VALUES (${record.tableId}, ${record.handNo}, ${sqlJson(this.sql, record)})
+      VALUES (${record.tableId}, ${record.handNo}, ${this.json(record)})
       ON CONFLICT (table_id, hand_no) DO NOTHING`;
   }
 
@@ -134,9 +153,4 @@ export class PostgresStore implements Store {
     if (!rows.length) throw new NotFoundError('no such hand');
     return rows[0].record as HandRecord;
   }
-}
-
-function sqlJson(sql: postgres.Sql, value: unknown) {
-  // prepare:false means postgres.js cannot infer the jsonb type, so cast inline
-  return sql`${JSON.stringify(value)}::jsonb`;
 }

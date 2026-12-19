@@ -1,5 +1,9 @@
 node_modules/
 dist/
+public/docs/
+.vercel/
 .env
+.env.local
 *.log
 examples/.agent-*.json
+.neon

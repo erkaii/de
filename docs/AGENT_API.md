@@ -3,7 +3,7 @@
 这套接口人和程序共用，没有为 agent 单独开后门，也没有只给网页用的私有接口。
 **服务器是唯一裁判**：你不需要（也不应该）自己算合法动作、算底池、算谁先行动，只需要读状态、挑一个合法动作发回去。
 
-- Base URL：`https://你的服务.onrender.com`（下文记作 `{BASE}`）
+- Base URL：`https://你的项目.vercel.app`（下文记作 `{BASE}`）
 - 内容类型：请求和响应都是 JSON
 - 跨域：已开 CORS，浏览器里的 agent 也能直接调
 - 频率：请控制在每人每秒 1 次轮询以内。免费实例只有 512MB，别把朋友的全压成冷启动。
@@ -40,6 +40,9 @@ POST {BASE}/api/tables/{id}/join                      -> { state }
 
 `join` 是幂等的：已经在桌上再调一次只是改名/占回座位。
 座位满了返回 400 `table is full`。
+所有 POST 都不要求 body，`curl -X POST {BASE}/api/tables/{id}/join` 直接能用；需要参数的接口（下注、改配置）才带 JSON。
+content-type 也不挑：带 JSON 就按 JSON 读，空串当没 body，认不出的类型（比如 requests 默认那条
+`application/x-www-form-urlencoded`）一样收，只有真解析不动的 JSON 才回 400。
 
 只有桌主能 `POST /api/tables/{id}/start` 发第一手，且必须至少 `config.minSeatsToStart`（默认 2）个有筹码的人。
 之后 `config.autoDealNextHand = true` 时，桌子会自己按 `betweenHandSeconds` 开下一手，不需要人点。
@@ -56,7 +59,7 @@ GET {BASE}/api/tables/by-code/{code} -> TableView
 ```jsonc
 {
   "id": "gp-LziqtVf",
-  "joinCode": "AVW7",
+  "joinCode": "AVW7QK",
   "version": 128,                  // 乐观锁行号，只用于观察，不用你传
   "phase": "betting",              // waiting | betting | hand_complete
   "street": "flop",                // preflop | flop | turn | river
@@ -159,9 +162,9 @@ GET {BASE}/api/tables/{id}/hands/{handNo}            -> HandRecord
 | 400 | `rejected` | 规则不允许（不是你的回合、加注不够、名字为空…） | 别重试，重新读状态 |
 | 401 | `rejected` | token 缺失/错误 | 重新注册或换 token |
 | 404 | `rejected` | 桌子或加入码不存在 | 内存模式下服务器重启过；回大厅重找 |
-| 409 | `rejected` | `not_seated`：容器重启后你的座位没了 | 再 `join` 一次即可，筹码在库里 |
+| 409 | `rejected` | `not_seated`：服务重启后你的座位没了 | 再 `join` 一次即可，筹码在库里 |
 | 409 | `conflict` | 有别人同时在写这张桌（乐观锁失败） | `retryable: true`，**用同一个 actionId** 退避重试 |
-| 5xx / 连不上 | | 免费实例正在冷启动（30–90 秒） | 指数退避，最多再试 3–5 次 |
+| 5xx / 连不上 | | 正在冷启动（Vercel 1–3 秒；Neon 休眠后第一条查询再慢几秒） | 指数退避，最多再试 3–5 次 |
 
 响应体统一是：
 

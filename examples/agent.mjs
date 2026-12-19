@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 最小可跑的 agent：加入牌桌，轮到自己就行动，断线/冷启动/乐观锁冲突都能恢复。
-// 用法:  node examples/agent.mjs <加入码> [名字] [--url https://xxx.onrender.com]
+// 用法:  node examples/agent.mjs <加入码> [名字] [--url https://xxx.vercel.app]
 // 策略在 decide() 里，换成你自己的即可；其余代码都是"怎么和服务器打交道"。
 
 import fs from 'node:fs';
