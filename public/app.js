@@ -15,6 +15,7 @@ const S = {
   timer: null,
   lobbyTimer: null,
   pending: null, // {actionId, body, tries}
+  raiseKey: null, // 当前这一拍加注框属于哪个决策点，用来判断能不能重置输入
   lastError: '',
 };
 
@@ -346,26 +347,34 @@ function renderActions(v) {
   if (raise) {
     $('raisebox').hidden = false;
     const slider = $('raise');
-    slider.min = raise.min;
-    slider.max = raise.max;
+    const input = $('raise_to');
+    // 轮询每 1.2 秒就会重画一次按钮，不加判断的话刚填的加注量下一拍被冲回最小值，
+    // 点"加注"发出去的一直是 raise.min。只在真正换了一个决策点时才重置。
+    const key = `${v.id}:${v.handNo}:${v.street}:${v.toAct}:${raise.min}:${raise.max}`;
+    const sameDecision = S.raiseKey === key;
+    S.raiseKey = key;
+
+    slider.min = input.min = raise.min;
+    slider.max = input.max = raise.max;
     slider.step = Math.max(1, v.config.smallBlind);
-    slider.value = raise.min;
-    $('raise_to').min = raise.min;
-    $('raise_to').max = raise.max;
-    $('raise_to').value = raise.min;
-    slider.oninput = () => ($('raise_to').value = slider.value);
-    $('raise_to').oninput = () => (slider.value = $('raise_to').value);
+
+    if (!sameDecision && document.activeElement !== input) {
+      slider.value = input.value = raise.min;
+    }
+    slider.oninput = () => (input.value = slider.value);
+    input.oninput = () => (slider.value = input.value);
     document.querySelectorAll('#raisebox [data-quick]').forEach((b) => {
       b.onclick = () => {
         const q = b.dataset.quick;
         const to = q === 'max' ? raise.max : Math.min(raise.max, Math.round((v.pot + v.currentBet) * Number(q) + v.currentBet));
         const val = Math.max(raise.min, to);
         slider.value = val;
-        $('raise_to').value = val;
+        input.value = val;
       };
     });
   } else {
     $('raisebox').hidden = true;
+    S.raiseKey = null;
   }
 }
 
