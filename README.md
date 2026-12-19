@@ -39,32 +39,43 @@ git init -q && git add -A && git commit -qm "holdem: render-ready"
 gh repo create holdem --private --source=. --push    # 或者手动建仓库再 push
 ```
 
-### 2. 建服务（Blueprint 一键）
+### 2. 建数据库（先建库，再建服务）
 
-Render 控制台 → **New → Blueprint** → 选这个仓库。它会读 [render.yaml](render.yaml)，
-自动创建 **1 个免费 Web Service + 1 个免费 Postgres**，并把 `DATABASE_URL` 注进环境变量。
+用 **Neon 免费层**：不要信用卡，也不会像 Render 免费 PG 那样 30 天过期。
 
-想手动建就选 **New → Web Service**，然后：
+1. [console.neon.tech](https://console.neon.tech) 注册 → **New Project**（Region 选 Singapore，跟服务同区）
+2. 在 project 的 **Connection Details** 里复制 **pooled** 连接串 —— 主机名带 `-pooler` 的那一条
+3. 粘贴到别处备用，里面有密码，别发到群里
+
+代码里用的是 `postgres({ max: 1, prepare: false })`，就是照着 Neon 的 pooler 配的。
+表不用手动建：服务启动时自己跑 `CREATE TABLE IF NOT EXISTS`。
+Neon 免费实例闲置后会休眠，第一次请求慢几秒，[src/server.ts](src/server.ts) 里已经内置 4 次指数退避重连。
+
+### 3. 建 Web Service
+
+Render 控制台 → **New → Web Service** → 选这个仓库，然后：
 
 | 项 | 值 |
 | --- | --- |
 | Build command | `npm install && npm run build` |
 | Start command | `npm start` |
-| Instance Type | **Free** (0.1 CPU / 512MB) |
+| Instance Type | **Free**（0.1 CPU / 512MB） |
+| Region | Singapore |
 | Health Check Path | `/health` |
-| Node Version | 22 |
 
-Environment 里加：`STORE=postgres`、`DATABASE_URL=<你的库连接串>`、`QUIET_LOGS=1`。
+Environment 里加三条：
 
-### 3. 数据库（这一步决定你能不能长期用）
+```
+STORE=postgres
+DATABASE_URL=<上一步那条 pooled 连接串>
+QUIET_LOGS=1
+```
 
-- **Render 免费 Postgres**：30 天后过期，过期即丢全部牌桌和 token。适合先试跑。
-- **推荐 Neon 免费层**（不会自动删）：[console.neon.tech](https://console.neon.tech) 建项目 →
-  复制 **pooled** 连接串（带 `-pooler` 的那个）→ 填进 Render 的 `DATABASE_URL`。
-  代码里用的是 `postgres({ max: 1, prepare: false })`，就是为 Neon 的 pooler 准备的。
-  Neon 免费实例也会休眠，第一次请求慢几秒，服务已内置 4 次指数退避重连。
+`STORE=postgres` 是保险丝：漏填 `DATABASE_URL` 会启动即报错，而不是悄悄退回内存模式（那样一重启牌桌就没了）。
 
-表结构由服务启动时自己建（`CREATE TABLE IF NOT EXISTS`），不用手动跑迁移。
+> [render.yaml](render.yaml) 里写的是同一套配置，想一键建就 **New → Blueprint** 选这个仓库，
+> 建完再把 `DATABASE_URL` 粘进环境变量。**别选 Render 自带的免费 Postgres**：每个 workspace 只让有 1 个、
+> 30 天到期后再等 14 天就直接删，牌桌和 token 会一起没。
 
 ### 4. 保活（不然每 15 分钟就要等冷启动）
 

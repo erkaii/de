@@ -202,6 +202,9 @@ export function buildApp(deps: AppDeps): FastifyInstance {
 export async function main(): Promise<void> {
   const config = loadConfig();
   const store = createStore(config);
+  if (config.store === 'memory') {
+    console.warn('[holdem] memory store: 容器一重启牌桌和 token 全没了，只适合本地开发');
+  }
   await initStore(store);
   const app = buildApp({ service: new GameService(store), store, config });
 

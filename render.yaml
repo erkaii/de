@@ -1,11 +1,15 @@
-# Render Blueprints：一个免费 Web Service + 一个免费 Postgres。
-# 在 Render Dashboard -> New -> Blueprint 里选这个仓库即可，或者手动照着建。
+# Render Blueprint：只声明一个免费 Web Service，不带数据库。
+# 数据库走 Neon 免费层（不要卡、不会 30 天过期），连接串自己在 Environment 里粘。
+#
+# 两种建法都行：
+#   A. New -> Blueprint -> 选这个仓库（读这个文件，一次建好服务）
+#   B. New -> Web Service -> 手动填下面这些值（可以完全不用 render.yaml）
 services:
   - type: web
     name: holdem
     runtime: node
     plan: free
-    # 离中国大陆近，延迟低；换成别区也行
+    # 离中国大陆近；换 oregon / frankfurt 也行，只是延迟差别
     region: singapore
     buildCommand: npm install && npm run build
     startCommand: npm start
@@ -15,18 +19,13 @@ services:
     envVars:
       - key: NODE_VERSION
         value: "22"
-      # 一定要 postgres：内存模式在容器被回收后什么都留不下
+      # 强制走 Postgres：漏填/填错 DATABASE_URL 会启动即报错，
+      # 而不是悄悄退回内存模式（内存模式一重启牌桌就没了）
       - key: STORE
         value: postgres
+      # 服务建好后去 console.neon.tech 复制 pooled 连接串（带 -pooler 的那个）粘进来。
+      # 留空时首次部署会失败，这是故意的——先建库再部署。
       - key: DATABASE_URL
-        fromDatabase:
-          name: holdem-db
-          property: connectionString
+        value: ""
       - key: QUIET_LOGS
         value: "1"
-
-databases:
-  - name: holdem-db
-    plan: free
-    region: singapore
-    # Render 的免费 PG 实例 30 天后会过期，见 README「数据库」一节
