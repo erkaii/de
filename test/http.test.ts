@@ -113,4 +113,153 @@ describe('http layer', () => {
     );
     await app.close();
   });
+
+  it('answers 201 when quick join opens a table and 200 when it fills one', async () => {
+    const app = makeApp();
+    const token = async (name: string) =>
+      (await app.inject({ method: 'POST', url: '/api/players', payload: { name } }).then((r) => r.json())).token as string;
+
+    const created = await app.inject({ method: 'POST', url: '/api/tables/auto-join', headers: { authorization: `Bearer ${await token('Ada')}` } });
+    assert.equal(created.statusCode, 201);
+    assert.equal(created.json().created, true);
+    const { id, config } = created.json().state;
+    assert.equal(config.maxSeats, 6, '空场时开的是 6 人桌');
+
+    const bob = await token('Bob');
+    const filled = await app.inject({ method: 'POST', url: '/api/tables/auto-join', headers: { authorization: `Bearer ${bob}` } });
+    assert.equal(filled.statusCode, 200);
+    assert.equal(filled.json().created, false);
+    assert.equal(filled.json().state.id, id);
+
+    const anon = await app.inject({ method: 'POST', url: '/api/tables/auto-join' });
+    assert.equal(anon.statusCode, 401);
+    await app.close();
+  });
+
+  it('opens a twelve-seat table and seats a guest on the last chair', async () => {
+    const app = makeApp();
+    const token = async (name: string) =>
+      (await app.inject({ method: 'POST', url: '/api/players', payload: { name } }).then((r) => r.json())).token as string;
+    const ada = await token('Ada');
+
+    const table = await app.inject({
+      method: 'POST',
+      url: '/api/tables',
+      headers: { authorization: `Bearer ${ada}` },
+      payload: { maxSeats: 12 },
+    });
+    assert.equal(table.statusCode, 201);
+    const { tableId } = table.json() as { tableId: string };
+
+    const last = await app.inject({
+      method: 'POST',
+      url: `/api/tables/${tableId}/join`,
+      headers: { authorization: `Bearer ${await token('Bob')}` },
+      payload: { seat: 11 },
+    });
+    assert.equal(last.statusCode, 200);
+    assert.equal(last.json().state.yourSeat, 11);
+    assert.equal(last.json().state.seats.length, 12);
+
+    const tooBig = await app.inject({
+      method: 'POST',
+      url: '/api/tables',
+      headers: { authorization: `Bearer ${ada}` },
+      payload: { maxSeats: 13 },
+    });
+    assert.equal(tooBig.statusCode, 400);
+    await app.close();
+  });
+
+  it('takes the clock only from the host and only off the menu', async () => {
+    const app = makeApp();
+    const token = async (name: string) =>
+      (await app.inject({ method: 'POST', url: '/api/players', payload: { name } }).then((r) => r.json())).token as string;
+    const ada = await token('Ada');
+    const bob = await token('Bob');
+    const table = await app.inject({
+      method: 'POST',
+      url: '/api/tables',
+      headers: { authorization: `Bearer ${ada}` },
+      payload: { maxSeats: 2, actionSeconds: 60 },
+    });
+    const { tableId } = table.json() as { tableId: string };
+
+    await app.inject({ method: 'POST', url: `/api/tables/${tableId}/join`, headers: { authorization: `Bearer ${bob}` } });
+
+    const offMenu = await app.inject({
+      method: 'POST',
+      url: `/api/tables/${tableId}/clock`,
+      headers: { authorization: `Bearer ${ada}` },
+      payload: { seconds: 45 },
+    });
+    assert.equal(offMenu.statusCode, 400);
+
+    const guest = await app.inject({
+      method: 'POST',
+      url: `/api/tables/${tableId}/clock`,
+      headers: { authorization: `Bearer ${bob}` },
+      payload: { seconds: 90 },
+    });
+    assert.equal(guest.statusCode, 400);
+    assert.match(guest.json().message, /only the host/);
+
+    const unlimited = await app.inject({
+      method: 'POST',
+      url: `/api/tables/${tableId}/clock`,
+      headers: { authorization: `Bearer ${ada}` },
+      payload: { seconds: 0 },
+    });
+    assert.equal(unlimited.statusCode, 200);
+    assert.equal(unlimited.json().state.config.actionSeconds, 0);
+    assert.equal(unlimited.json().state.handActionSeconds, 60, '本手还是老钟');
+
+    const badCreate = await app.inject({
+      method: 'POST',
+      url: '/api/tables',
+      headers: { authorization: `Bearer ${ada}` },
+      payload: { maxSeats: 6, actionSeconds: 45 },
+    });
+    assert.equal(badCreate.statusCode, 400);
+    await app.close();
+  });
+
+  it('keeps the pause switch in the host’s hands', async () => {
+    const app = makeApp();
+    const token = async (name: string) =>
+      (await app.inject({ method: 'POST', url: '/api/players', payload: { name } }).then((r) => r.json())).token as string;
+    const ada = await token('Ada');
+    const bob = await token('Bob');
+    const table = await app.inject({
+      method: 'POST',
+      url: '/api/tables',
+      headers: { authorization: `Bearer ${ada}` },
+      payload: { maxSeats: 2 },
+    });
+    const { tableId } = table.json() as { tableId: string };
+    await app.inject({ method: 'POST', url: `/api/tables/${tableId}/join`, headers: { authorization: `Bearer ${bob}` } });
+
+    const guest = await app.inject({
+      method: 'POST',
+      url: `/api/tables/${tableId}/pause`,
+      headers: { authorization: `Bearer ${bob}` },
+      payload: { value: true },
+    });
+    assert.equal(guest.statusCode, 400);
+    assert.match(guest.json().message, /only the host/);
+
+    // 不带 body 也算暂停：agent 少写一个 content-type 就能用
+    const paused = await app.inject({ method: 'POST', url: `/api/tables/${tableId}/pause`, headers: { authorization: `Bearer ${ada}` } });
+    assert.equal(paused.statusCode, 200);
+    assert.equal(paused.json().state.paused, true);
+
+    const resumed = await app.inject({
+      method: 'POST',
+      url: `/api/tables/${tableId}/pause`,
+      headers: { authorization: `Bearer ${ada}` },
+      payload: { value: false },
+    });
+    assert.equal(resumed.json().state.paused, false);
+    await app.close();
+  });
 });

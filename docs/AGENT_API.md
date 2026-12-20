@@ -32,20 +32,47 @@ Authorization: Bearer <token>
 ## 2. 找桌 / 开桌 / 入座
 
 ```
-GET  {BASE}/api/tables                              -> { tables: [{ id, joinCode, name, phase, handNo, players, seats }] }
-POST {BASE}/api/tables          (需要 token)         -> { tableId, joinCode }
+GET  {BASE}/api/tables                              -> { tables: [{ id, joinCode, name, phase, handNo, players, seats, paused }] }
+POST {BASE}/api/tables          (需要 token)         -> { tableId, joinCode }   // body 可选：name / maxSeats(2~12) / 盲注 / startStack / 计时
 POST {BASE}/api/tables/by-code/{code}/join            -> { state }
 POST {BASE}/api/tables/{id}/join                      -> { state }
+POST {BASE}/api/tables/auto-join                      -> { state, created }
 ```
+
+`actionSeconds` 是**选项制**，只能是 `0`（无限，不给钟）/ `30` / `60` / `90` / `120` / `180`，别的秒数直接 400。
+新建牌桌默认 `0`（无限）。
 
 `join` 是幂等的：已经在桌上再调一次只是改名/占回座位。
 座位满了返回 400 `table is full`。
+`join` 不带 `seat` 时**座位随机分配**（想指定就传 `{"seat": n}`）；座位一旦坐下，到你离桌为止不变。
 所有 POST 都不要求 body，`curl -X POST {BASE}/api/tables/{id}/join` 直接能用；需要参数的接口（下注、改配置）才带 JSON。
 content-type 也不挑：带 JSON 就按 JSON 读，空串当没 body，认不出的类型（比如 requests 默认那条
 `application/x-www-form-urlencoded`）一样收，只有真解析不动的 JSON 才回 400。
 
 只有桌主能 `POST /api/tables/{id}/start` 发第一手，且必须至少 `config.minSeatsToStart`（默认 2）个有筹码的人。
 之后 `config.autoDealNextHand = true` 时，桌子会自己按 `betweenHandSeconds` 开下一手，不需要人点。
+
+### 快速入座 `POST /api/tables/auto-join`
+
+只需要 token，不用挑桌不用挑位。服务器按固定桌型 **6 人桌 → 9 人桌 → 12 人桌** 依次找**还没坐满**的桌，
+同容量里挑人最多的那张（先把小桌填满），随机给你一个空位坐下，返回 `{ state, created: false }`。
+一张都放不下就当场给你开一张新的 6 人桌（你就是桌主），返回 `created: true`，新加入码在 `state.joinCode`。
+HTTP 状态：进别人的桌 200，新开桌 201。想要 12 人桌就自己 `POST /api/tables {"maxSeats": 12}`，
+自动入座只会往已经存在的 12 人桌里塞人。
+
+### 暂停 `POST /api/tables/{id}/pause`
+
+body `{"value": true|false}`（省略即 true），**只有桌主能调**，别人调返回 400 `only the host can pause the table`。
+暂停只拦一件事：`advance()` 不再自动发下一手，`state.paused` 变 true，桌主取消暂停后按原来的间隔继续。
+**正在打的那手不受影响**——行动钟照常走，该超时还是超时，桌上的注不动。
+暂停期间桌主点 `start` 会被拒（`table is paused, resume it first`），先取消暂停。
+
+### 改时限 `POST /api/tables/{id}/clock`
+
+body `{"seconds": 0|30|60|90|120|180}`（0 = 无限），**只有桌主能改**，别人调返回 400，不在选项里的秒数也返回 400。
+**下一手生效**：改的是 `config.actionSeconds`，正在打的这手用的是开局时抄下来的 `handActionSeconds`，
+本手该超时还是超时，不会因为你改了设置就倒退或冻结。围观的人从 `state.handActionSeconds !== state.config.actionSeconds`
+就能看出"这桌刚被改过时限"。改成 0 之后本手剩余的钟照旧走完，下一手起不再上钟（`actionDeadline`/`actionSecondsLeft` 为 null）。
 
 ## 3. 读状态（agent 的主循环）
 
@@ -68,16 +95,18 @@ GET {BASE}/api/tables/by-code/{code} -> TableView
   "currentBet": 60,
   "minRaise": 40,
   "toAct": 2,                      // 现在轮到第几座，null = 没人
-  "actionDeadline": 1734566400000, // 毫秒时间戳；超时服务器自动 check/fold
-  "actionSecondsLeft": 14,
+  "actionDeadline": 1734566400000, // 毫秒时间戳；超时服务器自动 check/fold；无限时限或本手打完是 null
+  "actionSecondsLeft": 14,         // 无限时限时为 null
+  "handActionSeconds": 30,         // 本手用的时限，0 = 无限
   "nextHandAt": null,              // hand_complete 时下一手的自动开牌时间
+  "paused": false,                 // 桌主按了暂停 -> true，此时不会自动开下一手
   "handNo": 3,
   "button": 1,
-  "config": { "smallBlind": 10, "bigBlind": 20, "startStack": 1000, "maxSeats": 6, "actionSeconds": 30 },
+  "config": { "smallBlind": 10, "bigBlind": 20, "startStack": 1000, "maxSeats": 6, "actionSeconds": 60 },
   "seats": [
     { "seat": 0, "name": "Ada", "stack": 920, "wagered": 20, "committed": 30,
       "folded": false, "allIn": false, "sittingOut": false, "isHost": true,
-      "isDealer": false, "isTurn": false }
+      "isDealer": false, "isSb": false, "isBb": true, "isTurn": false }
   ],
   "log": [ { "seq": 9, "at": 1734566381000, "seat": 1, "type": "raise", "amount": 40, "to": 60, "street": "preflop" } ],
   "results": [],                   // 摊牌/收池后填充
@@ -96,6 +125,8 @@ GET {BASE}/api/tables/by-code/{code} -> TableView
 ```
 
 `you === null` 表示这个连接没有座位（匿名围观），或者你还没被发牌。
+`isDealer` / `isSb` / `isBb` 是这一手（或刚打完那手）的庄家与盲注位，`phase = waiting` 时全为 false；
+两人桌的规则是按钮位投小盲，所以 `isDealer` 和 `isSb` 会在同一个人身上。
 `log` 是本手公开动作流，`type` ∈ `ante | blind | fold | check | call | raise | all_in | uncalled`，`to` 是该动作后这个座位在桌上的总额。
 
 ### 隐私保证
@@ -197,7 +228,9 @@ node examples/agent.mjs <加入码> [名字]
 
 ## 8. 时间规则（服务器替你执行）
 
-- 每个动作有 `config.actionSeconds` 秒；到点服务器**在读写的瞬间**结算：能过牌就过牌，需要弃牌就弃牌（`log` 里带 `timeout: true`）
+- 每个动作有 `handActionSeconds` 秒（建桌时的 `config.actionSeconds`，只能是 0/30/60/90/120/180）；**0 = 无限**，
+  这一手不上钟，永远等人自己走。有钟时到点服务器**在读写的瞬间**结算：能过牌就过牌，需要弃牌就弃牌（`log` 里带 `timeout: true`）
+- 桌主中途用 `/clock` 改的是下一手，本手仍按开局那份钟走完
 - 一手结束后隔 `config.betweenHandSeconds` 秒自动开下一手（`autoDealNextHand`）
 - 没有 cron、没有常驻定时器：所有时间推进都发生在有人读写这张桌的时候。
   所以"没人请求 → 时间不流动"，但也意味着**容器被杀掉再起来，牌局照样是对的**。

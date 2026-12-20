@@ -99,7 +99,14 @@ export interface TableState {
   acted: number[];
   lastAggressor: number | null;
   actionDeadline: number | null;
+  /** 这一手用的行动时限，开局时从 config 抄一份：房主中途改时限，正在打的这手不受影响 */
+  handActionSeconds: number;
   nextHandAt: number | null;
+  /** host-held brake: blocks dealing the next hand, never rewinds the current one */
+  paused: boolean;
+  /** blinds of the hand in progress (or the last one shown), so the UI can put a chip on them */
+  sb: number | null;
+  bb: number | null;
   revealed: number[];
   actions: ActionLog[];
   results: HandResult[];
@@ -113,6 +120,9 @@ export interface TableState {
 
 const STREETS: Street[] = ['preflop', 'flop', 'turn', 'river'];
 
+/** 时限是选项制，不是随便填秒数：0 = 无限（不给钟，等人自己走） */
+export const CLOCK_OPTIONS = [0, 30, 60, 90, 120, 180];
+
 export function defaultConfig(overrides: Partial<TableConfig> = {}): TableConfig {
   return {
     name: 'Home Game',
@@ -121,7 +131,7 @@ export function defaultConfig(overrides: Partial<TableConfig> = {}): TableConfig
     bigBlind: 20,
     ante: 0,
     startStack: 1000,
-    actionSeconds: 30,
+    actionSeconds: 0,
     betweenHandSeconds: 8,
     autoDealNextHand: true,
     minSeatsToStart: 2,
@@ -176,7 +186,11 @@ export function createTable(
     acted: [],
     lastAggressor: null,
     actionDeadline: null,
+    handActionSeconds: config.actionSeconds,
     nextHandAt: null,
+    paused: false,
+    sb: null,
+    bb: null,
     revealed: [],
     actions: [],
     results: [],
@@ -243,7 +257,17 @@ function pay(s: TableState, seat: Seat, amount: number, toFelt: boolean): number
   return paid;
 }
 
+/**
+ * 给下一个人上钟。时限读的是这一手开局时抄下来的那份，所以房主中途改设置
+ * 只会影响下一手；0（或旧数据里的 undefined 回退成 0）表示无限，直接不上钟。
+ */
+function armClock(s: TableState, at: number): void {
+  const seconds = s.handActionSeconds ?? s.config.actionSeconds;
+  s.actionDeadline = seconds > 0 ? at + seconds * 1000 : null;
+}
+
 export function startHand(s: TableState, now: number, seed?: string): TableState {
+  s.handActionSeconds = s.config.actionSeconds;
   const players = dealt(s);
   if (players.length < s.config.minSeatsToStart) {
     s.phase = 'waiting';
@@ -289,6 +313,8 @@ export function startHand(s: TableState, now: number, seed?: string): TableState
   const bbIndex = clockwise(s, sbIndex, seatedWithChips(s))!;
   const sb = s.seats[sbIndex];
   const bb = s.seats[bbIndex];
+  s.sb = sb.index;
+  s.bb = bb.index;
 
   const sbPaid = pay(s, sb, s.config.smallBlind, true);
   record(s, { at: now, seat: sb.index, type: 'blind', amount: sbPaid, to: sb.wagered, street: 'preflop' });
@@ -302,7 +328,7 @@ export function startHand(s: TableState, now: number, seed?: string): TableState
   s.lastAggressor = bb.index;
   s.toAct = clockwise(s, bb.index, canActHere(s));
   s.phase = 'betting';
-  s.actionDeadline = now + s.config.actionSeconds * 1000;
+  armClock(s, now);
   s.nextHandAt = null;
   refreshPot(s);
   return s;
@@ -361,7 +387,7 @@ function nextStreet(s: TableState, now: number): void {
     return;
   }
   s.toAct = clockwise(s, s.button, canActHere(s));
-  s.actionDeadline = now + s.config.actionSeconds * 1000;
+  armClock(s, now);
 }
 
 /** chips no live opponent covered go back to the bettor before the next card */
@@ -572,7 +598,7 @@ export function applyAction(s: TableState, req: ActionRequest): TableState {
     return s;
   }
   s.toAct = next;
-  s.actionDeadline = req.at + s.config.actionSeconds * 1000;
+  armClock(s, req.at);
   s.updatedAt = req.at;
   return s;
 }
@@ -589,7 +615,7 @@ export function advance(s: TableState, now: number): TableState {
       applyAction(s, { seat: seat.index, type: s.currentBet <= seat.wagered ? 'check' : 'fold', at: now, timeout: true });
       continue;
     }
-    if (s.phase === 'hand_complete' && s.config.autoDealNextHand && s.nextHandAt !== null && now >= s.nextHandAt) {
+    if (s.phase === 'hand_complete' && !s.paused && s.config.autoDealNextHand && s.nextHandAt !== null && now >= s.nextHandAt) {
       startHand(s, now);
       continue;
     }
@@ -599,14 +625,17 @@ export function advance(s: TableState, now: number): TableState {
   return s;
 }
 
-export function sit(s: TableState, playerId: string, name: string, seatIndex?: number): TableState {
+export function sit(s: TableState, playerId: string, name: string, seatIndex?: number, rng: () => number = Math.random): TableState {
   const existing = s.seats.find((x) => x.playerId === playerId);
   if (existing) {
     existing.name = name;
     return s;
   }
-  const target = seatIndex === undefined ? s.seats.find((x) => !x.playerId) : s.seats[seatIndex];
-  if (!target) throw new RuleError(seatIndex === undefined ? 'table is full' : 'no such seat');
+  const free = s.seats.filter((x) => !x.playerId);
+  if (!free.length) throw new RuleError('table is full');
+  // 随机入座：顺序占位会让先来的永远坐 0/1/2，一圈人里"谁在按钮位"变得可预测。
+  const target = seatIndex === undefined ? free[Math.floor(rng() * free.length)] : s.seats[seatIndex];
+  if (!target) throw new RuleError('no such seat');
   if (target.playerId) throw new RuleError('seat is taken');
   target.playerId = playerId;
   target.name = name;
@@ -626,6 +655,26 @@ export function stand(s: TableState, playerId: string): TableState {
   const wasButton = s.button === index;
   Object.assign(seat, emptySeat(index));
   if (wasButton) s.button = clockwise(s, index, seatedWithChips(s)) ?? s.button;
+  return s;
+}
+
+/** 房主暂停：只拦"发下一手"，正在打的那手照旧走完，行动钟不倒退也不冻结。 */
+export function setPaused(s: TableState, playerId: string, value: boolean): TableState {
+  if (playerId !== s.hostPlayerId) throw new RuleError('only the host can pause the table');
+  s.paused = value;
+  return s;
+}
+
+/**
+ * 房主改行动时限：只改"下一手起用哪份钟"，正在打的这手按开局时抄下的那份走完。
+ * 时限是选项制，随便填秒数会被拒。
+ */
+export function setClock(s: TableState, playerId: string, seconds: number): TableState {
+  if (playerId !== s.hostPlayerId) throw new RuleError('only the host can change the clock');
+  if (!CLOCK_OPTIONS.includes(seconds)) {
+    throw new RuleError(`clock must be one of ${CLOCK_OPTIONS.map((x) => (x === 0 ? 'unlimited' : `${x}s`)).join('/')}`);
+  }
+  s.config.actionSeconds = seconds;
   return s;
 }
 
@@ -659,6 +708,8 @@ export interface SeatView {
   sittingOut: boolean;
   isHost: boolean;
   isDealer: boolean;
+  isSb: boolean;
+  isBb: boolean;
   isTurn: boolean;
   hole?: Card[];
 }
@@ -676,7 +727,10 @@ export interface TableView {
   toAct: number | null;
   actionDeadline: number | null;
   actionSecondsLeft: number | null;
+  /** 本手用的时限，0=无限；和 config.actionSeconds 不一样就说明"下一手才生效" */
+  handActionSeconds: number;
   nextHandAt: number | null;
+  paused: boolean;
   handNo: number;
   button: number;
   config: TableConfig;
@@ -707,6 +761,8 @@ export function project(s: TableState, viewerSeat: number | null, now: number): 
       sittingOut: seat.sittingOut,
       isHost: seat.isHost,
       isDealer: seat.index === s.button && seat.playerId !== null,
+      isSb: seat.playerId !== null && s.sb === seat.index && s.phase !== 'waiting',
+      isBb: seat.playerId !== null && s.bb === seat.index && s.phase !== 'waiting',
       isTurn: s.toAct === seat.index,
     };
     if (seat.hole && (viewerSeat === seat.index || revealed.has(seat.index))) view.hole = seat.hole;
@@ -729,7 +785,9 @@ export function project(s: TableState, viewerSeat: number | null, now: number): 
     toAct: s.toAct,
     actionDeadline: s.actionDeadline,
     actionSecondsLeft: s.actionDeadline === null ? null : Math.max(0, Math.ceil((s.actionDeadline - now) / 1000)),
+    handActionSeconds: s.handActionSeconds ?? s.config.actionSeconds,
     nextHandAt: s.nextHandAt,
+    paused: s.paused === true,
     handNo: s.handNo,
     button: s.button,
     config: s.config,

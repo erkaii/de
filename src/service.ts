@@ -8,6 +8,8 @@ import {
   project,
   RuleError,
   seatOf,
+  setClock,
+  setPaused,
   setSittingOut,
   sit,
   startHand,
@@ -18,7 +20,7 @@ import {
   topUp,
 } from './engine/poker';
 import { newId, newJoinCode } from './store/memory';
-import { StaleError, Store, TableSummary } from './store/types';
+import { ConflictError, NotFoundError, StaleError, Store, TableSummary } from './store/types';
 
 export interface Actor {
   playerId: string;
@@ -39,6 +41,8 @@ export class NotSeatedError extends Error {
 
 const PROCESSED_LIMIT = 120;
 const TRANSACT_RETRIES = 4;
+/** 自动入座只考虑这三种固定桌型，从小到大；房主手动建桌可以到 12 */
+const AUTO_JOIN_TIERS = [6, 9, 12];
 
 /**
  * Every mutation is: load row -> advance the clock -> apply -> compare-and-set.
@@ -71,6 +75,30 @@ export class GameService {
     return this.transact(tableId, actor, (next) => sit(next, actor.playerId, actor.name, seatIndex));
   }
 
+  /**
+   * 快速入座：先塞满最小的那种桌（6 人桌优先于 9 人桌），一张都放不下才新开一桌。
+   * 逐张试而不是先算好再写，因为读到的座位数是别人的并发写之前的快照；
+   * CAS 失败或桌满就换下一张，最坏情况是多试一次。
+   */
+  async autoJoin(actor: Actor): Promise<GameResult & { created: boolean }> {
+    const summaries = await this.store.listTables();
+    for (const seats of AUTO_JOIN_TIERS) {
+      const candidates = summaries
+        .filter((t) => t.seats === seats && t.players < seats)
+        .sort((a, b) => b.players - a.players || b.updatedAt - a.updatedAt);
+      for (const t of candidates) {
+        try {
+          return { ...(await this.join(t.id, actor)), created: false };
+        } catch (err) {
+          if (err instanceof RuleError || err instanceof StaleError || err instanceof NotFoundError || err instanceof ConflictError) continue;
+          throw err;
+        }
+      }
+    }
+    const table = await this.createTable(actor, { maxSeats: AUTO_JOIN_TIERS[0] });
+    return { state: await this.view(table.tableId, actor), created: true };
+  }
+
   async leave(tableId: string, actor: Actor): Promise<GameResult> {
     return this.transact(tableId, actor, (next) => stand(next, actor.playerId));
   }
@@ -83,10 +111,21 @@ export class GameService {
     return this.transact(tableId, actor, (next) => topUp(next, actor.playerId, amount));
   }
 
+  /** 房主的暂停开关：拦住的只是"发下一手"，正在打的那手照常跑完 */
+  async pause(tableId: string, actor: Actor, value: boolean): Promise<GameResult> {
+    return this.transact(tableId, actor, (next) => setPaused(next, actor.playerId, value));
+  }
+
+  /** 房主改时限：改的是 config，下一手才生效，本手的钟不动 */
+  async clock(tableId: string, actor: Actor, seconds: number): Promise<GameResult> {
+    return this.transact(tableId, actor, (next) => setClock(next, actor.playerId, seconds));
+  }
+
   /** the host starts the very first hand; autoDealNextHand covers everything after that */
   async start(tableId: string, actor: Actor): Promise<GameResult> {
     return this.transact(tableId, actor, (next) => {
       if (actor.playerId !== next.hostPlayerId) throw new RuleError('only the host can start the table');
+      if (next.paused) throw new RuleError('table is paused, resume it first');
       if (next.phase !== 'waiting') throw new RuleError(`table is ${next.phase}, not waiting`);
       const ready = next.seats.filter((x) => x.playerId !== null && x.stack > 0 && !x.sittingOut).length;
       if (ready < next.config.minSeatsToStart) {

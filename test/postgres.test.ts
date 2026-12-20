@@ -30,10 +30,32 @@ describe('postgres store', { skip: url ? false : 'DATABASE_URL is not set' }, ()
       assert.equal(typeof raw, 'object');
       assert.equal(raw.id, tableId);
       assert.equal(raw.seats.length, 2);
-      assert.deepEqual(raw.seats.map((s) => s.name), ['Ada', 'Bob']);
+      // 入座是随机的，座位顺序不能再当成契约
+      assert.deepEqual(raw.seats.map((s) => s.name).sort(), ['Ada', 'Bob']);
+      assert.equal(raw.paused, false, '新建的牌桌默认没暂停');
+      assert.equal(raw.handActionSeconds, 60, '本手时限要能原样读回来');
 
       const view = await service.view(tableId, ada);
       assert.equal(view.seats.filter((s) => s.name).length, 2);
+    });
+  });
+
+  it('round-trips the pause flag through the JSONB row', async () => {
+    await withStore(async (service, store) => {
+      const ada = await service.registerPlayer('Ada');
+      const bob = await service.registerPlayer('Bob');
+      const { tableId } = await service.createTable(ada, { maxSeats: 2 });
+      await service.join(tableId, bob);
+      await service.pause(tableId, ada, true);
+
+      assert.equal((await store.loadTable(tableId)).paused, true);
+      assert.equal((await service.view(tableId, bob)).paused, true);
+      assert.equal((await store.listTables()).find((t) => t.id === tableId)?.paused, true);
+      await assert.rejects(() => service.start(tableId, ada), /paused/);
+
+      await service.pause(tableId, ada, false);
+      assert.equal((await service.view(tableId, ada)).paused, false);
+      await service.start(tableId, ada);
     });
   });
 

@@ -7,7 +7,7 @@ import { loadConfig, AppConfig } from './config';
 import { createStore } from './store';
 import { Actor, GameService, NotSeatedError } from './service';
 import { ConflictError, NotFoundError, StaleError, Store } from './store/types';
-import { RuleError } from './engine/poker';
+import { CLOCK_OPTIONS, RuleError } from './engine/poker';
 
 export class UnauthorizedError extends Error {
   statusCode = 401;
@@ -111,12 +111,12 @@ export function buildApp(deps: AppDeps): FastifyInstance {
           type: 'object',
           properties: {
             name: { type: 'string', maxLength: 40 },
-            maxSeats: { type: 'integer', minimum: 2, maximum: 9 },
+            maxSeats: { type: 'integer', minimum: 2, maximum: 12 },
             smallBlind: { type: 'integer', minimum: 1 },
             bigBlind: { type: 'integer', minimum: 2 },
             ante: { type: 'integer', minimum: 0 },
             startStack: { type: 'integer', minimum: 1 },
-            actionSeconds: { type: 'integer', minimum: 5, maximum: 120 },
+            actionSeconds: { type: 'integer', enum: CLOCK_OPTIONS },
             betweenHandSeconds: { type: 'integer', minimum: 0, maximum: 300 },
             autoDealNextHand: { type: 'boolean' },
           },
@@ -141,11 +141,17 @@ export function buildApp(deps: AppDeps): FastifyInstance {
 
   const joinSchema = {
     params: tableParams,
-    body: { type: 'object', properties: { seat: { type: 'integer', minimum: 0, maximum: 8 } } },
+    body: { type: 'object', properties: { seat: { type: 'integer', minimum: 0, maximum: 11 } } },
   };
   app.post('/api/tables/:id/join', { schema: joinSchema }, async (req) =>
     service.join((req.params as { id: string }).id, await actorOf(req), (req.body as { seat?: number })?.seat),
   );
+  // 快速入座：座位由服务器随机分配，桌型由服务器按人数挑最小的空桌，全满才新开一桌
+  app.post('/api/tables/auto-join', async (req, reply) => {
+    const result = await service.autoJoin(await actorOf(req));
+    return reply.code(result.created ? 201 : 200).send(result);
+  });
+
   app.post(
     '/api/tables/by-code/:code/join',
     { schema: { params: codeParams, body: joinSchema.body } },
@@ -169,6 +175,21 @@ export function buildApp(deps: AppDeps): FastifyInstance {
     '/api/tables/:id/sitout',
     { schema: { params: tableParams, body: { type: 'object', properties: { value: { type: 'boolean' } } } } },
     async (req) => service.sitOut((req.params as { id: string }).id, await actorOf(req), (req.body as { value?: boolean })?.value !== false),
+  );
+  app.post(
+    '/api/tables/:id/pause',
+    { schema: { params: tableParams, body: { type: 'object', properties: { value: { type: 'boolean' } } } } },
+    async (req) => service.pause((req.params as { id: string }).id, await actorOf(req), (req.body as { value?: boolean })?.value !== false),
+  );
+  app.post(
+    '/api/tables/:id/clock',
+    {
+      schema: {
+        params: tableParams,
+        body: { type: 'object', required: ['seconds'], properties: { seconds: { type: 'integer', enum: CLOCK_OPTIONS } } },
+      },
+    },
+    async (req) => service.clock((req.params as { id: string }).id, await actorOf(req), (req.body as { seconds: number }).seconds),
   );
   app.post(
     '/api/tables/:id/refill',

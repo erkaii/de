@@ -109,6 +109,7 @@ export function summarize(state: TableState): TableSummary {
     handNo: state.handNo,
     players: state.seats.filter((x) => x.playerId).length,
     seats: state.config.maxSeats,
+    paused: state.paused === true,
     updatedAt: state.updatedAt,
   };
 }

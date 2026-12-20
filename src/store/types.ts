@@ -18,6 +18,7 @@ export interface TableSummary {
   handNo: number;
   players: number;
   seats: number;
+  paused: boolean;
   updatedAt: number;
 }
 

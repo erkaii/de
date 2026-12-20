@@ -5,9 +5,12 @@ import {
   advance,
   applyAction,
   createTable,
+  defaultConfig,
   legalActions,
   project,
   RuleError,
+  setClock,
+  setPaused,
   sit,
   startHand,
   TableState,
@@ -329,5 +332,122 @@ describe('late seats', () => {
     startHand(s, T0 + 5000);
     assert.equal(s.seats[2].folded, false);
     assert.equal(s.seats[2].hole?.length, 2, 'Cal is dealt into the next hand');
+  });
+});
+
+describe('seating', () => {
+  it('scatters arrivals over the empty seats instead of filling 0,1,2 in order', () => {
+    const landed = new Set<number>();
+    for (let i = 0; i < 40; i++) {
+      const s = table({ maxSeats: 6 });
+      sit(s, 'p1', 'Ada', undefined, () => (i % 6) / 6 + 0.01);
+      landed.add(s.seats.findIndex((x) => x.playerId === 'p1'));
+    }
+    assert.equal(landed.size, 6, 'every seat can be the one you get');
+  });
+
+  it('still honours an explicit seat and says so when the table is full', () => {
+    const s = table({ maxSeats: 2 });
+    sit(s, 'p1', 'Ada', 1);
+    assert.equal(s.seats[1].playerId, 'p1');
+    sit(s, 'p2', 'Bob');
+    assert.throws(() => sit(s, 'p3', 'Cal'), /table is full/);
+  });
+});
+
+describe('blind badges', () => {
+  it('records which seats posted the blinds', () => {
+    const s = threeHanded([1000, 1000, 1000]);
+    assert.equal(s.sb, 2);
+    assert.equal(s.bb, 0);
+
+    const v = project(s, 0, T0);
+    assert.equal(v.seats.find((x) => x.seat === 2)!.isSb, true);
+    assert.equal(v.seats.find((x) => x.seat === 0)!.isBb, true);
+    assert.equal(v.seats.find((x) => x.seat === 1)!.isDealer, true);
+    assert.equal(v.seats.find((x) => x.seat === 1)!.isSb, false);
+  });
+
+  it('shows nothing while the table is still waiting for players', () => {
+    const s = table();
+    sit(s, 'p1', 'Ada', 0);
+    sit(s, 'p2', 'Bob', 1);
+    assert.ok(project(s, 0, T0).seats.every((x) => !x.isSb && !x.isBb));
+  });
+});
+
+describe('host pause', () => {
+  it('blocks the next deal but lets the hand in progress finish', () => {
+    const s = setPaused(threeHanded([1000, 1000, 1000]), 'p1', true);
+    applyAction(s, { seat: s.toAct!, type: 'fold', at: T0 });
+    applyAction(s, { seat: s.toAct!, type: 'fold', at: T0 + 1000 });
+    assert.equal(s.phase, 'hand_complete');
+
+    const parked = advance(s, T0 + 600_000);
+    assert.equal(parked.phase, 'hand_complete', '暂停期间不自动开下一手');
+    assert.equal(parked.paused, true);
+    assert.equal(parked.handNo, 1);
+
+    setPaused(parked, 'p1', false);
+    assert.equal(advance(parked, T0 + 600_001).phase, 'betting', '取消暂停后接着发');
+  });
+
+  it('does not freeze the action clock', () => {
+    const s = setPaused(threeHanded([1000, 1000, 1000]), 'p1', true);
+    const turn = s.toAct;
+    const after = advance(s, T0 + 31_000); // advance 就地改状态，所以先记下轮到的座位
+    assert.notEqual(after.toAct, turn, '超时照常结算');
+    assert.ok(after.actions.some((x) => x.timeout));
+  });
+
+  it('is the host’s switch only', () => {
+    const s = threeHanded([1000, 1000, 1000]);
+    assert.throws(() => setPaused(s, 'p2', true), /only the host/);
+  });
+});
+
+describe('action clock', () => {
+  it('is unlimited by default and never arms a deadline', () => {
+    assert.equal(defaultConfig().actionSeconds, 0, '默认无限时限');
+    const s = threeHanded([1000, 1000, 1000], { actionSeconds: 0 });
+    assert.equal(s.handActionSeconds, 0);
+    assert.equal(s.actionDeadline, null);
+
+    const turn = s.toAct;
+    const later = advance(s, T0 + 3_600_000);
+    assert.equal(later.phase, 'betting', '不限时就不会被超时吃掉');
+    assert.equal(later.toAct, turn);
+    assert.equal(later.actions.some((x) => x.timeout), false);
+
+    applyAction(s, { seat: s.toAct!, type: 'fold', at: T0 + 1_000 });
+    assert.equal(s.actionDeadline, null, '换人也不上钟');
+  });
+
+  it('keeps the clock the hand started with when the host changes it mid-hand', () => {
+    const s = threeHanded([1000, 1000, 1000]);
+    assert.equal(s.actionDeadline, T0 + 30_000);
+    assert.equal(project(s, 0, T0).handActionSeconds, 30);
+
+    setClock(s, 'p1', 180);
+    assert.equal(s.config.actionSeconds, 180, 'config 立刻记下新选择');
+    assert.equal(s.handActionSeconds, 30, '本手还是老钟');
+    assert.equal(s.actionDeadline, T0 + 30_000, '本手的截止时间不能被改回去');
+
+    for (let i = 0; i < 3 && s.phase === 'betting'; i++) {
+      applyAction(s, { seat: s.toAct!, type: 'fold', at: T0 + 2_000 * (i + 1) });
+    }
+    assert.equal(s.phase, 'hand_complete');
+
+    const next = advance(s, T0 + 60_000);
+    assert.equal(next.phase, 'betting', 'betweenHandSeconds 8 秒，到点开下一手');
+    assert.equal(next.handActionSeconds, 180);
+    assert.equal(next.actionDeadline, T0 + 60_000 + 180_000, '新时限从下一手起用');
+  });
+
+  it('is the host’s switch, and a fixed menu', () => {
+    const s = threeHanded([1000, 1000, 1000]);
+    assert.throws(() => setClock(s, 'p2', 60), /only the host/);
+    assert.throws(() => setClock(s, 'p1', 45), /clock must be one of/);
+    assert.doesNotThrow(() => setClock(s, 'p1', 0));
   });
 });

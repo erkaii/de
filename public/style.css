@@ -91,41 +91,90 @@ details.create summary { cursor: pointer; color: var(--gold); }
   border-radius: 6px; padding: 1px 7px; font-size: 12px;
 }
 
-/* 牌桌 */
+/* 牌桌：座位沿椭圆周排布，位置由 app.js 写成 --x/--y 百分比 */
 .tablebar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .tablebar strong { font-size: 16px; }
 .grow { flex: 1; }
 .status { font-size: 13px; color: var(--dim); }
+/* 倒计时是牌桌上最需要一眼看到的东西，字号单独拉大 */
+.status .clock {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--gold);
+  letter-spacing: 0.5px;
+}
+.status .pending { font-size: 12px; color: var(--gold); }
 .status.bad { color: #ffb4a8; }
+.status.paused { color: var(--gold); }
+.clockwrap { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--dim); }
+.clockwrap select { padding: 4px 6px; }
 
 .felt {
   position: relative;
   border: 1px solid var(--line);
-  border-radius: 22px;
+  border-radius: 50% / 38%;
   background: radial-gradient(700px 320px at 50% 20%, #1c6a4f, var(--felt) 70%);
-  padding: 22px;
-  min-height: 320px;
+  box-shadow: inset 0 0 0 10px rgba(0, 0, 0, 0.16);
+  height: clamp(430px, 66vw, 570px);
+  margin-top: 6px;
+}
+.felt.dense { height: clamp(470px, 74vw, 640px); }
+.board {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(58%, 420px);
+  text-align: center;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  align-items: center;
+  gap: 8px;
 }
-.board { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .street { color: var(--gold); font-size: 13px; letter-spacing: 3px; }
 .amounts { display: flex; gap: 18px; font-size: 13px; color: var(--dim); }
 .amounts b { color: var(--ink); font-family: ui-monospace, Menlo, monospace; }
 
-.seats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.seats { position: absolute; inset: 0; }
 .seat {
+  position: absolute;
+  left: var(--x, 50%);
+  top: var(--y, 50%);
+  transform: translate(-50%, -50%);
+  width: var(--seat-w, 152px);
   border: 1px solid var(--line);
   border-radius: 14px;
-  padding: 10px;
-  background: rgba(0, 0, 0, 0.24);
-  display: flex; flex-direction: column; gap: 5px;
+  padding: 9px;
+  background: rgba(0, 0, 0, 0.32);
+  display: flex; flex-direction: column; gap: 4px;
   transition: box-shadow 0.2s, border-color 0.2s;
 }
 .seat.turn { border-color: var(--gold); box-shadow: 0 0 0 2px rgba(233, 196, 106, 0.35); }
 .seat.you { background: rgba(233, 196, 106, 0.08); }
 .seat.dim { opacity: 0.55; }
+/* 10~12 人桌：座位宽度由 app.js 按实测弧长写进 --seat-w，这里只管挤到极小档时丢掉什么 */
+.seats.dense .seat { padding: 6px; gap: 2px; border-radius: 11px; }
+.seats.dense .stack { font-size: 15px; }
+.seats.dense .seat .cards.small { display: none; }
+.seats.dense .chips { gap: 3px; }
+.seats.dense .chip { font-size: 10px; padding: 0 5px; }
+.seats.micro .who { font-size: 12px; }
+.seats.micro .stack { font-size: 14px; }
+.seats.micro .bet { display: none; }
+.seats.micro .pos.d, .seats.micro .pos.sb, .seats.micro .pos.bb { width: 17px; height: 17px; font-size: 9px; }
+.seats.micro .seat { padding: 4px; }
+/* 空位只留个号码，避免一圈黑框把牌桌撑得很挤 */
+.seat.empty {
+  width: auto;
+  min-width: 52px;
+  align-items: center;
+  background: transparent;
+  border-style: dashed;
+  opacity: 0.5;
+  padding: 5px 9px;
+}
+.seat.empty .who { font-weight: 500; font-size: 12px; color: var(--dim); }
 .who { font-weight: 600; display: flex; align-items: center; gap: 6px; }
 .who .you { font-size: 11px; color: var(--gold); border: 1px solid var(--gold); border-radius: 999px; padding: 0 6px; }
 .stack { font-family: ui-monospace, Menlo, monospace; font-size: 18px; }
@@ -142,6 +191,20 @@ details.create summary { cursor: pointer; color: var(--gold); }
 .chip.warn { background: #e08a3c; color: #22150a; font-weight: 700; }
 .chip.muted { color: var(--dim); }
 .chip.host { background: var(--gold); color: #241d09; }
+
+/* 庄家 / 小盲 / 大盲：三枚圆片，跟着 button 和盲注位走 */
+.pos { position: absolute; top: -9px; display: inline-grid; place-items: center; font-style: normal; }
+.pos.d, .pos.sb, .pos.bb {
+  width: 22px; height: 22px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+.pos { left: -9px; }
+.pos.d { left: auto; right: -9px; background: #fbfbf7; color: #16261f; }
+.pos.sb { background: #6cb2a3; color: #06231b; }
+.pos.bb { background: #2f7f68; color: #eaf3ee; }
 
 .cards { display: flex; gap: 5px; flex-wrap: wrap; }
 .pc {
@@ -196,5 +259,10 @@ details.create summary { cursor: pointer; color: var(--gold); }
 
 @media (max-width: 640px) {
   .logwrap { grid-template-columns: 1fr; }
-  .felt { padding: 14px; }
+  .felt { height: clamp(390px, 96vw, 470px); border-radius: 50% / 34%; }
+  .seat { width: var(--seat-w, 112px); padding: 6px; }
+  .seat .cards.small { display: none; }
+  .stack { font-size: 15px; }
+  .board { width: 70%; }
+  .pos.d, .pos.sb, .pos.bb { width: 19px; height: 19px; font-size: 10px; }
 }

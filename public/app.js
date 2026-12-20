@@ -99,8 +99,8 @@ async function loadLobby() {
             (t) => `<div class="tbl">
           <b>${esc(t.name)}</b>
           <span class="tag">${esc(t.joinCode)}</span>
-          <span class="dim">${t.players}/${t.seats} · ${phaseZh(t.phase)} · 第 ${t.handNo} 手</span>
-          <button data-code="${esc(t.joinCode)}">加入</button>
+          <span class="dim">${t.players}/${t.seats} · ${phaseZh(t.phase)}${t.paused ? ' · 暂停中' : ''} · 第 ${t.handNo} 手</span>
+          <button data-code="${esc(t.joinCode)}" ${t.players >= t.seats ? 'disabled' : ''}>${t.players >= t.seats ? '已满' : '加入'}</button>
         </div>`,
           )
           .join('')
@@ -123,7 +123,20 @@ async function joinByCode(code) {
     const res = await api(`/api/tables/by-code/${encodeURIComponent(c)}/join`, { method: 'POST', body: {} });
     openTable(res.state);
   } catch (err) {
+    if (/table is full/.test(err.message)) return toast('这桌坐满了，点"快速加入"另开一桌');
     toast('加入失败：' + err.message);
+  }
+}
+
+async function quickJoin() {
+  if (!requireMe()) return;
+  try {
+    const res = await api('/api/tables/auto-join', { method: 'POST', body: {} });
+    openTable(res.state);
+    $('code').value = res.state.joinCode || '';
+    toast(res.created ? `没有空位，为你新开了一张 ${res.state.config.maxSeats} 人桌：${res.state.joinCode}` : '已入座，座位随机安排', 'ok');
+  } catch (err) {
+    toast('快速加入失败：' + err.message);
   }
 }
 
@@ -138,12 +151,14 @@ async function createTable() {
   if (!requireMe()) return;
   const body = {
     name: $('t_name').value.trim() || '朋友局',
+    // 桌型固定 6/9/12 三档，API 本身允许 2-12，agent 可以自己填
     maxSeats: num($('t_seats'), 6),
     smallBlind: num($('t_sb'), 10),
     bigBlind: num($('t_bb'), 20),
     ante: num($('t_ante'), 0),
     startStack: num($('t_stack'), 1000),
-    actionSeconds: num($('t_clock'), 30),
+    // 时限是选项制，0 = 无限（num() 对 0 取 fallback，正好就是 0）
+    actionSeconds: num($('t_clock'), 0),
     betweenHandSeconds: num($('t_gap'), 8),
     autoDealNextHand: $('t_auto').checked,
   };
@@ -240,6 +255,11 @@ function render() {
   $('reset').hidden = !isHost(v);
   const me = v.yourSeat !== null ? v.seats[v.yourSeat] : null;
   $('sitout').textContent = me?.sittingOut ? '回到座位' : '起立等待';
+  $('pause').hidden = !isHost(v);
+  $('pause').textContent = v.paused ? '继续发牌' : '暂停';
+  $('clockwrap').hidden = !isHost(v);
+  // 别在桌主正开着下拉的时候把值盖回去
+  if (document.activeElement !== $('t_hclock')) $('t_hclock').value = String(v.config.actionSeconds);
 
   $('cards-board').innerHTML = cardHtml(v.board);
   renderSeats(v);
@@ -250,13 +270,33 @@ function render() {
   const status = $('t_status');
   if (!S.lastError) {
     status.classList.remove('bad');
-    status.textContent =
-      v.phase === 'betting' && v.actionSecondsLeft !== null
-        ? `轮到 ${nameOf(v, v.toAct)} · 剩 ${v.actionSecondsLeft}s`
+    status.classList.toggle('paused', !!v.paused);
+    const head =
+      v.phase === 'betting'
+        ? `轮到 ${esc(nameOf(v, v.toAct))} · <b class="clock">${v.actionSecondsLeft === null ? '不限时' : `${v.actionSecondsLeft}s`}</b>`
         : v.phase === 'hand_complete'
           ? '本手结束'
           : '等待玩家';
+    // 暂停不冻结行动钟，所以正在打的那手仍然要看到倒计时
+    status.innerHTML =
+      (v.paused
+        ? v.phase === 'betting'
+          ? `已暂停 · ${head}`
+          : '已暂停 · 本手打完不再开下一手'
+        : head) +
+      // 桌主中途改了时限：本手还是老钟，得说清楚什么时候生效
+      (v.phase === 'betting' && v.handActionSeconds !== v.config.actionSeconds
+        ? ` <span class="pending">时限已改 ${clockZh(v.config.actionSeconds)}，下一手生效</span>`
+        : '');
   }
+}
+
+function clockZh(seconds) {
+  if (!seconds) return '无限';
+  if (seconds < 60) return `${seconds} 秒`;
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return s ? `${m} 分 ${s} 秒` : `${m} 分钟`;
 }
 
 function streetZh(street, phase) {
@@ -273,20 +313,72 @@ function nameOf(v, seat) {
   return v.seats[seat]?.name || '空位';
 }
 
+/* 座位落在椭圆周上（半径是 .felt 宽/高的百分比），自己的座位转到正下方 */
+const SEAT_RX = 43;
+const SEAT_RY = 39;
+const DENSE_RX = 45;
+const DENSE_RY = 44;
+
+function seatRing(total) {
+  return total > 9 ? [DENSE_RX, DENSE_RY] : [SEAT_RX, SEAT_RY];
+}
+
+/* Ramanujan 近似：座位框能有多宽，取决于这一段弧到底有多长 */
+function ringPerimeter(w, h, rx, ry) {
+  const a = (rx / 100) * w;
+  const b = (ry / 100) * h;
+  const k = ((a - b) / (a + b)) ** 2;
+  return (Math.PI * (a + b) * (3 - k)) / (4 - 3 * k);
+}
+
+function seatXY(index, total, anchor) {
+  // 序号大的座位落在你左边，跟行动方向一致；围观时退回按钮位当锚点
+  const [rx, ry] = seatRing(total);
+  const turn = ((((index - anchor) % total) + total) % total) / total;
+  const angle = Math.PI / 2 + turn * Math.PI * 2;
+  return [50 + rx * Math.cos(angle), 50 + ry * Math.sin(angle)];
+}
+
+/** 一圈就这么长弧，座位框宽度得跟着桌面实测尺寸缩，否则 12 人桌会互相压住 */
+function fitSeats(wrap, total) {
+  const felt = wrap.closest('.felt');
+  const box = felt ? felt.getBoundingClientRect() : null;
+  if (!box || !box.width) return;
+  const [rx, ry] = seatRing(total);
+  const arc = ((ringPerimeter(box.width, box.height, rx, ry) / total) * 0.9) | 0;
+  const w = Math.max(66, Math.min(152, arc));
+  wrap.style.setProperty('--seat-w', w + 'px');
+  wrap.classList.toggle('micro', w < 104);
+}
+
 function renderSeats(v) {
   const seats = v.seats.slice().sort((a, b) => a.seat - b.seat);
-  $('seats').innerHTML = seats
+  const anchor = v.yourSeat === null || v.yourSeat === undefined ? (v.button >= 0 ? v.button : 0) : v.yourSeat;
+  const wrap = $('seats');
+  const dense = seats.length > 9;
+  wrap.classList.toggle('dense', dense);
+  document.querySelectorAll('.felt').forEach((f) => f.classList.toggle('dense', dense));
+  fitSeats(wrap, seats.length);
+  wrap.innerHTML = seats
     .map((s) => {
+      const [x, y] = seatXY(s.seat, seats.length, anchor);
+      const place = `style="--x:${x.toFixed(2)}%;--y:${y.toFixed(2)}%"`;
+      if (!s.name) return `<div class="seat empty" ${place}><div class="who">空位 ${s.seat + 1}</div></div>`;
+
+      const pos = [
+        s.isSb ? '<i class="pos sb" title="小盲">SB</i>' : '',
+        s.isBb ? '<i class="pos bb" title="大盲">BB</i>' : '',
+        s.isDealer ? '<i class="pos d" title="庄家按钮">D</i>' : '',
+      ].join('');
       const tags = [
-        s.name && s.isDealer ? '<i class="chip">D</i>' : '',
-        s.name && s.allIn ? '<i class="chip warn">ALL IN</i>' : '',
-        s.name && s.folded ? `<i class="chip muted">${s.committed === 0 && v.phase === 'betting' ? '等下一手' : '弃牌'}</i>` : '',
-        s.name && s.sittingOut ? '<i class="chip muted">等待</i>' : '',
-        s.name && s.isHost ? '<i class="chip host">桌主</i>' : '',
+        s.allIn ? '<i class="chip warn">All In</i>' : '',
+        s.folded ? `<i class="chip muted">${s.committed === 0 && v.phase === 'betting' ? '等下一手' : '弃牌'}</i>` : '',
+        s.sittingOut ? '<i class="chip muted">起立等待</i>' : '',
+        s.isHost ? '<i class="chip host">桌主</i>' : '',
       ].join('');
       const bet = s.wagered > 0 ? `<span class="bet">桌面 ${s.wagered}</span>` : '';
-      return `<div class="seat ${s.isTurn ? 'turn' : ''} ${v.yourSeat === s.seat ? 'you' : ''} ${s.folded ? 'dim' : ''}">
-        <div class="who">${esc(s.name || '空位')}${v.yourSeat === s.seat ? ' <span class="you">你</span>' : ''}</div>
+      return `<div class="seat ${s.isTurn ? 'turn' : ''} ${v.yourSeat === s.seat ? 'you' : ''} ${s.folded ? 'dim' : ''}" ${place}>${pos}
+        <div class="who">${esc(s.name)}${v.yourSeat === s.seat ? ' <span class="you">你</span>' : ''}</div>
         <div class="stack">${s.stack}</div>
         <div class="cards small">${cardHtml(s.hole)}</div>
         <div class="chips">${bet}${tags}</div>
@@ -335,7 +427,7 @@ function renderActions(v) {
     return;
   }
 
-  const label = { fold: '弃牌', check: '过牌', call: '跟注', raise: '加注', all_in: '全压' };
+  const label = { fold: '弃牌', check: '过牌', call: '跟注', raise: '加注', all_in: 'All In' };
   box.innerHTML = v.you.legalActions
     .map((a) => {
       const amt = a.type === 'call' && a.callAmount ? ` ${a.callAmount}` : '';
@@ -486,6 +578,7 @@ function cardHtml(cards) {
 $('register').onclick = () => register().catch((e) => toast(e.message));
 $('name').addEventListener('keydown', (e) => e.key === 'Enter' && register().catch((err) => toast(err.message)));
 $('join').onclick = () => joinByCode();
+$('quick').onclick = () => quickJoin();
 $('code').addEventListener('keydown', (e) => e.key === 'Enter' && joinByCode());
 $('create').onclick = () => createTable();
 $('copy').onclick = async () => {
@@ -501,6 +594,20 @@ $('leave').onclick = async () => {
   if (!S.tableId) return leaveTable();
   await api(`/api/tables/${S.tableId}/leave`, { method: 'POST', body: {}, quiet: true }).catch(() => {});
   leaveTable();
+};
+$('pause').onclick = async () => {
+  const v = S.view;
+  await api(`/api/tables/${S.tableId}/pause`, { method: 'POST', body: { value: !v?.paused } }).catch((e) => toast(e.message));
+  refresh();
+};
+$('t_hclock').onchange = async (e) => {
+  const seconds = Math.trunc(Number(e.target.value));
+  const res = await api(`/api/tables/${S.tableId}/clock`, { method: 'POST', body: { seconds } }).catch((err) => {
+    toast('改时限失败：' + err.message);
+    return null;
+  });
+  if (res) toast(`时限 ${clockZh(seconds)}，下一手生效`, 'ok');
+  refresh();
 };
 $('sitout').onclick = async () => {
   const v = S.view;
